@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRepositoryForURL(t *testing.T) {
@@ -250,5 +251,24 @@ func TestWriteThroughKeepsPushedCommitHashAfterRebuild(t *testing.T) {
 	}
 	if got := git(t, virtual, "rev-parse", "refs/heads/main"); got != pushed {
 		t.Fatalf("rebuild rewrote the pushed commit: %s != %s\n%s\n---\n%s", got, pushed, git(t, virtual, "cat-file", "commit", got), git(t, clone, "cat-file", "commit", pushed))
+	}
+}
+
+func TestPushTokenAcceptsGitHubTokenAndSession(t *testing.T) {
+	o := newOAuth()
+	o.sessions["abc123"] = pushSession{token: "gho_fromsession", expires: time.Now().Add(time.Hour)}
+	for password, want := range map[string]string{
+		"ghp_direct":        "ghp_direct",
+		"github_pat_direct": "github_pat_direct",
+		"abc123":            "gho_fromsession",
+		"unknown":           "",
+		"":                  "",
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/o/r/p.git/git-receive-pack", nil)
+		r.SetBasicAuth("x-access-token", password)
+		got, ok := o.token(r)
+		if got != want || ok != (want != "") {
+			t.Errorf("password %q: got %q %v, want %q", password, got, ok, want)
+		}
 	}
 }

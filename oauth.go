@@ -130,10 +130,18 @@ func (o *OAuth) callback(w http.ResponseWriter, r *http.Request) {
 	_ = oauthPage.Execute(w, struct{ Remote, Password string }{Remote: remote, Password: password})
 }
 
+// token returns the GitHub token a push acts with. The Basic password is
+// either a session password from the browser flow or a GitHub token itself
+// (e.g. `gh auth token`), so a Git credential helper can push without a
+// browser. GitHub checks the token during write-through; a rejected token
+// rolls the virtual push back.
 func (o *OAuth) token(r *http.Request) (string, bool) {
 	_, password, ok := r.BasicAuth()
 	if !ok || password == "" {
 		return "", false
+	}
+	if isGitHubToken(password) {
+		return password, true
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -143,6 +151,16 @@ func (o *OAuth) token(r *http.Request) (string, bool) {
 		return "", false
 	}
 	return s.token, true
+}
+
+// isGitHubToken recognizes GitHub's token formats by their documented prefixes.
+func isGitHubToken(s string) bool {
+	for _, prefix := range []string{"ghp_", "gho_", "ghu_", "ghs_", "github_pat_"} {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 var oauthPage = template.Must(template.New("oauth").Parse(`<!doctype html><title>subgit authorization complete</title><h1>GitHub authorization complete</h1><p>Configure this repository's push URL. The generated password expires in eight hours; repeat this authorization when it expires.</p><pre>git remote set-url --push origin https://oauth2:{{.Password}}@{{.Remote}}</pre>`))

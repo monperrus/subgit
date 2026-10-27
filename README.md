@@ -17,7 +17,16 @@ For an OAuth-authorized write-through push, visit:
 https://subgit.gakoy.com/auth/github?return_to=/OWNER/REPOSITORY/FOLDER.git
 ```
 
-Then copy the push-URL command from the callback page, commit as usual, and run `git push`.
+Then copy the push-URL command from the callback page, commit as usual, and run `git push`. That password expires after eight hours.
+
+Without a browser, push with a GitHub token as the HTTPS password (any user name). With the GitHub CLI, configure a credential helper once:
+
+```sh
+git config --global credential.https://subgit.gakoy.com.helper \
+  '!f() { test "$1" = get && echo username=x-access-token && echo "password=$(gh auth token)"; }; f'
+```
+
+The push is applied to GitHub with that token, so it needs write access to the upstream repository.
 
 Requested GitHub directories are cached. Their virtual history contains commits that affect the selected path, with that path removed from the checkout root.
 
