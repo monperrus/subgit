@@ -178,48 +178,52 @@ func TestEnsureReturnsRetryableErrorWhileRebuilding(t *testing.T) {
 	}
 }
 
-func TestKeepOnlyRef(t *testing.T) {
-	repository := t.TempDir()
-	if err := run(context.Background(), "git", "init", repository); err != nil {
+// TestSyncFetchesOnlySelectedDirectory builds through a blobless mirror and
+// checks that the result is the history a full-clone filter-repo produces.
+func TestSyncFetchesOnlySelectedDirectory(t *testing.T) {
+	work := upstream(t)
+	commitFile(t, work, "data/big.csv", "outside\n")
+	commitFile(t, work, "paper/paper.tex", "v2\n")
+	git(t, work, "branch", "other")
+	git(t, work, "update-ref", "refs/tags/v1", "HEAD")
+	up := filepath.Join(t.TempDir(), "upstream.git")
+	if err := run(context.Background(), "git", "clone", "--bare", work, up); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(context.Background(), "git", "-C", repository, "config", "user.name", "Test"); err != nil {
+	git(t, up, "config", "uploadpack.allowFilter", "true")
+	git(t, up, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+	s := testServer(t, "1m")
+	r := Repository{Name: "paper", Upstream: "file://" + up, Ref: "main", Path: "paper"}
+	if err := s.ensure(context.Background(), r, "id"); err != nil {
 		t.Fatal(err)
 	}
-	if err := run(context.Background(), "git", "-C", repository, "config", "user.email", "test@example.com"); err != nil {
+	virtual := filepath.Join(s.config.DataDir, "repositories", r.Name+".git")
+	if got := git(t, virtual, "for-each-ref", "--format=%(refname)"); got != "refs/heads/main" {
+		t.Fatalf("refs = %q", got)
+	}
+	git(t, virtual, "fsck", "--strict")
+
+	outside := git(t, up, "rev-parse", "main:data/big.csv")
+	mirrors, _ := filepath.Glob(filepath.Join(s.config.DataDir, "sources", "*.git"))
+	if len(mirrors) != 1 {
+		t.Fatalf("mirrors = %v", mirrors)
+	}
+	if !strings.Contains(git(t, mirrors[0], "rev-list", "--objects", "--missing=print", "main"), "?"+outside) {
+		t.Fatal("mirror holds file contents outside the selected directory")
+	}
+
+	full := filepath.Join(t.TempDir(), "full.git")
+	if err := run(context.Background(), "git", "clone", "--mirror", up, full); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repository, "paper.txt"), []byte("paper\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := run(context.Background(), "git", "-C", repository, "add", "paper.txt"); err != nil {
-		t.Fatal(err)
-	}
-	if err := run(context.Background(), "git", "-C", repository, "commit", "-m", "paper"); err != nil {
-		t.Fatal(err)
-	}
-	if err := run(context.Background(), "git", "-C", repository, "branch", "other"); err != nil {
-		t.Fatal(err)
-	}
-	head, err := runOutput(context.Background(), "git", "-C", repository, "rev-parse", "HEAD")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := run(context.Background(), "git", "-C", repository, "update-ref", "refs/tags/latest", strings.TrimSpace(string(head))); err != nil {
-		t.Fatal(err)
-	}
-	if err := keepOnlyRef(context.Background(), filepath.Join(repository, ".git"), "refs/heads/main"); err != nil {
-		t.Fatal(err)
-	}
-	refs, err := runOutput(context.Background(), "git", "-C", repository, "for-each-ref", "--format=%(refname)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Fields(string(refs)); len(got) != 1 || got[0] != "refs/heads/main" {
-		t.Fatalf("refs = %v", got)
+	git(t, full, "filter-repo", "--force", "--refs", "refs/heads/main", "--path", "paper/", "--path-rename", "paper/:")
+	if got, want := git(t, virtual, "rev-parse", "main"), git(t, full, "rev-parse", "main"); got != want {
+		t.Fatalf("virtual head %s differs from full-clone filter-repo %s", got, want)
 	}
 }
 
+// A push of several commits must survive a rebuild commit by commit.
 func TestWriteThroughKeepsPushedCommitHashAfterRebuild(t *testing.T) {
 	work := upstream(t)
 	up := filepath.Join(t.TempDir(), "upstream.git")
@@ -239,11 +243,14 @@ func TestWriteThroughKeepsPushedCommitHashAfterRebuild(t *testing.T) {
 	git(t, clone, "config", "user.name", "Pusher")
 	git(t, clone, "config", "user.email", "pusher@example.com")
 	git(t, clone, "config", "commit.gpgsign", "false") // signed pushes cannot be reproduced
-	commitFile(t, clone, "paper.tex", "pushed\n")
+	before := git(t, virtual, "rev-parse", "refs/heads/main")
+	for _, content := range []string{"pushed 1\n", "pushed 2\n", "pushed 3\n"} {
+		commitFile(t, clone, "paper.tex", content)
+	}
 	git(t, clone, "push", "origin", "main")
 	pushed := git(t, clone, "rev-parse", "HEAD")
 
-	if err := s.writeThrough(context.Background(), r, ""); err != nil {
+	if err := s.writeThrough(context.Background(), r, "", before); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.ensure(context.Background(), r, "id"); err != nil {

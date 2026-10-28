@@ -28,7 +28,7 @@ git config --global credential.https://subgit.gakoy.com.helper \
 
 The push is applied to GitHub with that token, so it needs write access to the upstream repository.
 
-Requested GitHub directories are cached. Their virtual history contains commits that affect the selected path, with that path removed from the checkout root.
+Requested GitHub directories are cached. Their virtual history contains commits that affect the selected path, with that path removed from the checkout root. All directories of one upstream share a blobless mirror (commits and trees only); a build downloads only the file contents under its directory, so a new directory of a large repository is ready in seconds.
 
 ## Freshness guarantee
 
@@ -81,7 +81,7 @@ Users begin authorization at:
 https://HOST/auth/github?return_to=/OWNER/REPOSITORY/FOLDER.git
 ```
 
-The callback creates an eight-hour opaque Git HTTPS password and displays a command that sets the remote's push URL. It is not a GitHub token. A push updates the virtual repository, then subgit projects its tree into the selected folder in the upstream repository and pushes that commit to GitHub with the OAuth access token. The token stays in process memory and expires with the push session.
+The callback creates an eight-hour opaque Git HTTPS password and displays a command that sets the remote's push URL. It is not a GitHub token. A push updates the virtual repository, then subgit projects each pushed commit into the selected folder in the upstream repository and pushes those commits to GitHub with the OAuth access token. The token stays in process memory and expires with the push session.
 
 ```sh
 git clone https://HOST/OWNER/REPOSITORY/FOLDER.git
@@ -94,8 +94,8 @@ git add . && git commit -m "Update selected folder" && git push
 
 - Only public GitHub repositories and their `main` branch are currently supported.
 - A virtual push succeeds only after its upstream projection succeeds. If GitHub rejects the projection—for example because the upstream branch moved—the virtual branch is rolled back and Git reports a conflict.
-- The service projects the complete virtual tree into the selected directory. The upstream commit keeps the virtual commit's author, committer, dates and message, so the rebuilt virtual repository reproduces the pushed commit hash. One exception: subgit cannot reproduce a GPG/SSH signature. A signed pushed commit is therefore replaced by an unsigned commit with the same content, and the pusher must run `git pull --rebase`, or disable commit signing for the clone.
-- Every rebuild re-filters the full upstream history. For a large repository, a fetch right after an upstream commit can receive the retryable 503 until the rebuild completes. On this instance a full rebuild of `labri-progress/what-are-they-doing` took about 2 minutes.
+- The service projects each pushed commit's complete virtual tree into the selected directory, one upstream commit per pushed commit. Each upstream commit keeps its virtual commit's author, committer, dates and message, so the rebuilt virtual repository reproduces the pushed commit hashes. Merge commits keep only their first parent, so a pushed merge is rewritten. One exception: subgit cannot reproduce a GPG/SSH signature. A signed pushed commit is therefore replaced by an unsigned commit with the same content, and the pusher must run `git pull --rebase`, or disable commit signing for the clone.
+- Every rebuild re-filters the full upstream history. For a large repository, a fetch right after an upstream commit can receive the retryable 503 until the rebuild completes. Building `labri-progress/what-are-they-doing/paper` from scratch takes about 20 seconds.
 - OAuth sessions are held in memory, so a service restart requires users to authorize again.
 - Run this behind TLS. The callback-provided temporary password is stored in the Git remote's push URL.
 

@@ -1,5 +1,5 @@
-// subgit serves selected directories of monorepos as ordinary, read-only Git
-// repositories.  The virtual repository contains a filtered copy of the
+// subgit serves selected directories of monorepos as ordinary Git
+// repositories; pushes are written through to the upstream directory.  The virtual repository contains a filtered copy of the
 // source history, so standard Git clients need no special support.
 package main
 
@@ -57,12 +57,13 @@ type Repository struct {
 }
 
 type Server struct {
-	config Config
-	oauth  *OAuth
-	mu     sync.RWMutex // excludes git-http-backend while a repo directory is replaced
-	builds sync.Map     // id -> *build; at most one materialization per virtual repo
-	known  sync.Map     // id -> Repository; polled in the background
-	status sync.Map
+	config  Config
+	oauth   *OAuth
+	mu      sync.RWMutex // excludes git-http-backend while a repo directory is replaced
+	builds  sync.Map     // id -> *build; at most one materialization per virtual repo
+	known   sync.Map     // id -> Repository; polled in the background
+	sources sync.Map     // mirror key -> *sync.Mutex guarding that shared mirror
+	status  sync.Map
 	// statusMu serializes status read-modify-writes.
 	statusMu sync.Mutex
 }
@@ -145,26 +146,78 @@ func validateRepository(r Repository) error {
 	return nil
 }
 
+// sourceMirror updates the blobless mirror of r's upstream branch and returns
+// its path. All virtual repositories of one upstream share it, so a new
+// directory of a large monorepo costs no full clone. It holds commits and
+// trees only: filtering never reads file contents.
+func (s *Server) sourceMirror(ctx context.Context, r Repository) (string, func(), error) {
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(r.Upstream+"\x00"+r.Ref)))[:20]
+	mirror := filepath.Join(s.config.DataDir, "sources", key+".git")
+	v, _ := s.sources.LoadOrStore(key, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	if _, err := os.Stat(mirror); os.IsNotExist(err) {
+		if err := run(ctx, "git", "clone", "--bare", "--filter=blob:none", "--single-branch", "--branch", r.Ref, r.Upstream, mirror); err != nil {
+			mu.Unlock()
+			_ = os.RemoveAll(mirror)
+			return "", nil, fmt.Errorf("clone source: %w", err)
+		}
+		// Builds copy from the mirror with a filter.
+		for _, kv := range [][2]string{{"uploadpack.allowFilter", "true"}, {"uploadpack.allowAnySHA1InWant", "true"}} {
+			if err := run(ctx, "git", "-C", mirror, "config", kv[0], kv[1]); err != nil {
+				mu.Unlock()
+				return "", nil, err
+			}
+		}
+	} else if err != nil {
+		mu.Unlock()
+		return "", nil, err
+	} else if err := run(ctx, "git", "-C", mirror, "fetch", "--prune", "--no-tags", "origin", "+refs/heads/"+r.Ref+":refs/heads/"+r.Ref); err != nil {
+		mu.Unlock()
+		return "", nil, fmt.Errorf("fetch source: %w", err)
+	}
+	return mirror, mu.Unlock, nil
+}
+
+// fetchPathBlobs fetches, in one request, the file contents under prefix in
+// the history of ref. filter-repo needs them: fast-import looks up every blob
+// it keeps. A local sparse filter selects them without contacting upstream.
+func fetchPathBlobs(ctx context.Context, repository, ref, prefix string) error {
+	pattern := exec.CommandContext(ctx, "git", "-C", repository, "hash-object", "-w", "--stdin")
+	pattern.Stdin = strings.NewReader("/" + prefix + "\n")
+	oid, err := pattern.Output()
+	if err != nil {
+		return fmt.Errorf("store sparse pattern: %w", err)
+	}
+	objects, err := runOutput(ctx, "git", "-C", repository, "rev-list", "--objects", "--missing=print", "--filter=sparse:oid="+strings.TrimSpace(string(oid)), ref)
+	if err != nil {
+		return fmt.Errorf("list contents: %w", err)
+	}
+	var missing strings.Builder
+	for _, line := range strings.Split(string(objects), "\n") {
+		if strings.HasPrefix(line, "?") {
+			missing.WriteString(line[1:] + "\n")
+		}
+	}
+	if missing.Len() == 0 {
+		return nil
+	}
+	fetch := exec.CommandContext(ctx, "git", "-C", repository, "-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--stdin", "origin")
+	fetch.Stdin = strings.NewReader(missing.String())
+	if out, err := fetch.CombinedOutput(); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 func (s *Server) sync(ctx context.Context, r Repository) error {
 	root := filepath.Join(s.config.DataDir, "repositories")
-	mirror := filepath.Join(root, r.Name+".source.git")
 	target := filepath.Join(root, r.Name+".git")
 	if err := os.MkdirAll(root, 0755); err != nil {
 		return err
 	}
-	if _, err := os.Stat(mirror); os.IsNotExist(err) {
-		if err := run(ctx, "git", "clone", "--mirror", r.Upstream, mirror); err != nil {
-			return fmt.Errorf("clone source: %w", err)
-		}
-	} else if err != nil {
-		return err
-	} else if err := run(ctx, "git", "-C", mirror, "remote", "update", "--prune"); err != nil {
-		return fmt.Errorf("fetch source: %w", err)
-	}
-	source, err := runOutput(ctx, "git", "-C", mirror, "rev-parse", "refs/heads/"+r.Ref)
-	if err != nil {
-		return fmt.Errorf("read source head: %w", err)
-	}
+	// Full per-repository mirrors predate the shared blobless mirrors.
+	_ = os.RemoveAll(filepath.Join(root, r.Name+".source.git"))
 
 	// Build away from the live repository. --no-local prevents filter-repo from
 	// mutating objects in the source mirror through hard links.
@@ -173,20 +226,51 @@ func (s *Server) sync(ctx context.Context, r Repository) error {
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	if err := run(ctx, "git", "clone", "--mirror", "--no-local", mirror, tmp); err != nil {
+	mirror, unlock, err := s.sourceMirror(ctx, r)
+	if err != nil {
+		return err
+	}
+	source, err := runOutput(ctx, "git", "-C", mirror, "rev-parse", "refs/heads/"+r.Ref)
+	if err == nil {
+		err = run(ctx, "git", "clone", "--bare", "--no-local", "--filter=blob:none", mirror, tmp)
+	}
+	unlock()
+	if err != nil {
 		return fmt.Errorf("copy source: %w", err)
 	}
+	// Missing objects must fail loudly instead of being fetched one by one.
+	for _, key := range []string{"extensions.partialClone", "remote.origin.promisor", "remote.origin.partialCloneFilter"} {
+		_ = run(ctx, "git", "-C", tmp, "config", "--unset", key)
+	}
+	if err := run(ctx, "git", "-C", tmp, "remote", "set-url", "origin", r.Upstream); err != nil {
+		return err
+	}
 	prefix := strings.Trim(r.Path, "/") + "/"
+	if err := fetchPathBlobs(ctx, tmp, "refs/heads/"+r.Ref, prefix); err != nil {
+		return fmt.Errorf("fetch %s contents: %w", prefix, err)
+	}
 	if err := run(ctx, "git", "-C", tmp, "filter-repo", "--force", "--refs", "refs/heads/"+r.Ref, "--path", prefix, "--path-rename", prefix+":"); err != nil {
 		return fmt.Errorf("filter history: %w", err)
 	}
-	if err := keepOnlyRef(ctx, tmp, "refs/heads/"+r.Ref); err != nil {
-		return fmt.Errorf("prune virtual refs: %w", err)
-	}
-	if err := run(ctx, "git", "-C", tmp, "config", "http.receivepack", "true"); err != nil {
+
+	// Copy the filtered branch into a complete, ordinary repository; the
+	// fetch fails if any object of the virtual history is missing.
+	next, err := os.MkdirTemp(root, r.Name+".final-")
+	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(tmp, upstreamFile), source, 0644); err != nil {
+	defer os.RemoveAll(next)
+	for _, args := range [][]string{
+		{"init", "-q", "--bare"},
+		{"symbolic-ref", "HEAD", "refs/heads/" + r.Ref},
+		{"fetch", "-q", "--no-tags", tmp, "+refs/heads/" + r.Ref + ":refs/heads/" + r.Ref},
+		{"config", "http.receivepack", "true"},
+	} {
+		if err := run(ctx, "git", append([]string{"-C", next}, args...)...); err != nil {
+			return fmt.Errorf("assemble virtual repository: %w", err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(next, upstreamFile), source, 0644); err != nil {
 		return err
 	}
 
@@ -199,29 +283,13 @@ func (s *Server) sync(ctx context.Context, r Repository) error {
 			return err
 		}
 	}
-	err = os.Rename(tmp, target)
+	err = os.Rename(next, target)
 	s.mu.Unlock()
 	if err != nil {
 		return err
 	}
 	_ = os.RemoveAll(old)
 	log.Printf("synced %s from %s:%s at %s", r.Name, r.Upstream, r.Path, strings.TrimSpace(string(source)))
-	return nil
-}
-
-func keepOnlyRef(ctx context.Context, repository, keep string) error {
-	refs, err := runOutput(ctx, "git", "-C", repository, "for-each-ref", "--format=%(refname)")
-	if err != nil {
-		return fmt.Errorf("list refs: %w", err)
-	}
-	for _, ref := range strings.Fields(string(refs)) {
-		if ref == keep {
-			continue
-		}
-		if err := run(ctx, "git", "-C", repository, "update-ref", "-d", ref); err != nil {
-			return fmt.Errorf("delete %s: %w", ref, err)
-		}
-	}
 	return nil
 }
 
@@ -385,7 +453,7 @@ func runOutput(ctx context.Context, name string, args ...string) ([]byte, error)
 	return b, nil
 }
 
-func (s *Server) writeThrough(ctx context.Context, r Repository, token string) error {
+func (s *Server) writeThrough(ctx context.Context, r Repository, token, oldHead string) error {
 	root := filepath.Join(s.config.DataDir, "repositories")
 	virtual := filepath.Join(root, r.Name+".git")
 	head, err := runOutput(ctx, "git", "-C", virtual, "rev-parse", "refs/heads/"+r.Ref)
@@ -411,14 +479,40 @@ func (s *Server) writeThrough(ctx context.Context, r Repository, token string) e
 	if err := run(ctx, "git", "-C", work, "checkout"); err != nil {
 		return fmt.Errorf("checkout upstream directory for write: %w", err)
 	}
-	destination := filepath.Join(work, filepath.FromSlash(r.Path))
+	// Replay each pushed commit, so that the next materialization reproduces
+	// every pushed hash, not only the last one. Merges keep their first parent.
+	commits := []string{strings.TrimSpace(string(head))}
+	if oldHead != "" {
+		out, err := runOutput(ctx, "git", "-C", virtual, "rev-list", "--reverse", "--first-parent", oldHead+".."+commits[0])
+		if err != nil {
+			return fmt.Errorf("list pushed commits: %w", err)
+		}
+		if pushed := strings.Fields(string(out)); len(pushed) > 0 {
+			commits = pushed
+		}
+	}
+	for _, c := range commits {
+		if err := projectCommit(ctx, virtual, work, r.Path, c); err != nil {
+			return err
+		}
+	}
+	if err := run(ctx, "git", "-C", work, "push", "origin", "HEAD:refs/heads/"+r.Ref); err != nil {
+		return fmt.Errorf("push upstream projection: %w", err)
+	}
+	return nil
+}
+
+// projectCommit commits, in the upstream checkout work, the tree of the
+// virtual commit c under path, with c's message, author and committer.
+func projectCommit(ctx context.Context, virtual, work, path, c string) error {
+	destination := filepath.Join(work, filepath.FromSlash(path))
 	if err := os.RemoveAll(destination); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(destination, 0755); err != nil {
 		return err
 	}
-	archive := exec.CommandContext(ctx, "git", "-C", virtual, "archive", strings.TrimSpace(string(head)))
+	archive := exec.CommandContext(ctx, "git", "-C", virtual, "archive", c)
 	tar := exec.CommandContext(ctx, "tar", "-x", "-C", destination)
 	pipe, err := archive.StdoutPipe()
 	if err != nil {
@@ -434,15 +528,15 @@ func (s *Server) writeThrough(ctx context.Context, r Repository, token string) e
 	if err := tar.Wait(); err != nil {
 		return err
 	}
-	if err := run(ctx, "git", "-C", work, "add", "--", r.Path); err != nil {
+	if err := run(ctx, "git", "-C", work, "add", "--", path); err != nil {
 		return err
 	}
-	raw, err := runOutput(ctx, "git", "-C", virtual, "cat-file", "commit", strings.TrimSpace(string(head)))
+	raw, err := runOutput(ctx, "git", "-C", virtual, "cat-file", "commit", c)
 	if err != nil {
 		return fmt.Errorf("read pushed commit message: %w", err)
 	}
 	_, message, _ := bytes.Cut(raw, []byte("\n\n"))
-	identity, err := runOutput(ctx, "git", "-C", virtual, "log", "-1", "--format=%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd", "--date=raw", strings.TrimSpace(string(head)))
+	identity, err := runOutput(ctx, "git", "-C", virtual, "log", "-1", "--format=%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd", "--date=raw", c)
 	if err != nil {
 		return fmt.Errorf("read pushed commit identity: %w", err)
 	}
@@ -463,9 +557,6 @@ func (s *Server) writeThrough(ctx context.Context, r Repository, token string) e
 		"GIT_COMMITTER_NAME="+id[3], "GIT_COMMITTER_EMAIL="+id[4], "GIT_COMMITTER_DATE="+id[5])
 	if out, err := commit.CombinedOutput(); err != nil {
 		return fmt.Errorf("commit upstream projection: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	if err := run(ctx, "git", "-C", work, "push", "origin", "HEAD:refs/heads/"+r.Ref); err != nil {
-		return fmt.Errorf("push upstream projection: %w", err)
 	}
 	return nil
 }
@@ -541,7 +632,7 @@ func (s *Server) handleGit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if isPush {
-		if err := s.writeThrough(r.Context(), virtual, token); err != nil {
+		if err := s.writeThrough(r.Context(), virtual, token, oldHead); err != nil {
 			if oldHead != "" {
 				_ = run(context.Background(), "git", "-C", filepath.Join(s.config.DataDir, "repositories", virtual.Name+".git"), "update-ref", "refs/heads/"+virtual.Ref, oldHead)
 			}
