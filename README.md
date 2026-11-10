@@ -35,7 +35,7 @@ Requested GitHub directories are cached. Their virtual history contains commits 
 Virtual commits have different ids from their upstream commits, because the selected path is removed. Each virtual commit names its upstream commit:
 
 - in an `Upstream-Commit: <sha>` trailer of its message;
-- in a note under `refs/notes/upstream`. Git does not fetch notes by default; fetch them once with `git fetch origin 'refs/notes/*:refs/notes/*'`, then `git log --notes=upstream` shows them.
+- in a note under `refs/notes/upstream`. Git does not fetch notes by default. Every rebuild replaces this ref (it is not a fast-forward), so fetch it with a forced refspec; to get it with every fetch, configure it once with `git config --add remote.origin.fetch '+refs/notes/upstream:refs/notes/upstream'`. Then `git log --notes=upstream` shows them.
 
 A commit pushed through subgit has no `Upstream-Commit` trailer, since its id is chosen by the pusher before the upstream commit exists. Instead, its upstream commit carries a `Subgit-Commit: <virtual sha>` trailer, and the note names the upstream commit as for any other commit.
 
