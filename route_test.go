@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"net/http"
@@ -362,6 +364,34 @@ func TestWriteThroughKeepsPushedCommitHashAfterRebuild(t *testing.T) {
 		if note := git(t, virtual, "notes", "--ref=upstream", "show", c); note != "Upstream-Commit: "+upstreamCommits[i] {
 			t.Errorf("note on %s = %q", c, note)
 		}
+	}
+}
+
+// Git gzips large fetch negotiations; the backend must decompress them.
+func TestBackendAcceptsGzipRequest(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "r.git")
+	work := upstream(t)
+	if err := run(context.Background(), "git", "clone", "-q", "--bare", work, repo); err != nil {
+		t.Fatal(err)
+	}
+	var body bytes.Buffer
+	z := gzip.NewWriter(&body)
+	z.Write([]byte("0014command=ls-refs\n0001000bunborn\n0000"))
+	z.Close()
+	r := httptest.NewRequest(http.MethodPost, "/r.git/git-upload-pack", &body)
+	r.Header.Set("Content-Type", "application/x-git-upload-pack-request")
+	r.Header.Set("Content-Encoding", "gzip")
+	r.Header.Set("Git-Protocol", "version=2")
+	w := httptest.NewRecorder()
+	var stderr bytes.Buffer
+	cmd := backendCommand(r, root, "/r.git/git-upload-pack")
+	cmd.Stderr = &stderr
+	if err := streamCGI(w, cmd); err != nil {
+		t.Fatalf("%v: %s", err, stderr.String())
+	}
+	if !strings.Contains(w.Body.String(), "refs/heads/main") {
+		t.Fatalf("response = %q", w.Body.String())
 	}
 }
 

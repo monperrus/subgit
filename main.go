@@ -634,13 +634,7 @@ func (s *Server) handleGit(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	cmd := exec.CommandContext(r.Context(), "git", "http-backend")
-	cmd.Stdin = r.Body
-	cmd.Env = append(os.Environ(),
-		"GIT_PROJECT_ROOT="+filepath.Join(s.config.DataDir, "repositories"), "GIT_HTTP_EXPORT_ALL=1",
-		"REQUEST_METHOD="+r.Method, "PATH_INFO=/"+virtual.Name+".git/"+suffix, "QUERY_STRING="+r.URL.RawQuery,
-		"CONTENT_TYPE="+r.Header.Get("Content-Type"), "CONTENT_LENGTH="+r.Header.Get("Content-Length"),
-		"REMOTE_ADDR="+r.RemoteAddr, "HTTP_GIT_PROTOCOL="+r.Header.Get("Git-Protocol"))
+	cmd := backendCommand(r, filepath.Join(s.config.DataDir, "repositories"), "/"+virtual.Name+".git/"+suffix)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if !isPush {
@@ -667,6 +661,21 @@ func (s *Server) handleGit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeCGI(w, out.Bytes())
+}
+
+// backendCommand prepares git http-backend for request r on pathInfo under
+// root. Git compresses large negotiation requests, so the backend must see
+// Content-Encoding to decompress them.
+func backendCommand(r *http.Request, root, pathInfo string) *exec.Cmd {
+	cmd := exec.CommandContext(r.Context(), "git", "http-backend")
+	cmd.Stdin = r.Body
+	cmd.Env = append(os.Environ(),
+		"GIT_PROJECT_ROOT="+root, "GIT_HTTP_EXPORT_ALL=1",
+		"REQUEST_METHOD="+r.Method, "PATH_INFO="+pathInfo, "QUERY_STRING="+r.URL.RawQuery,
+		"CONTENT_TYPE="+r.Header.Get("Content-Type"), "CONTENT_LENGTH="+r.Header.Get("Content-Length"),
+		"HTTP_CONTENT_ENCODING="+r.Header.Get("Content-Encoding"),
+		"REMOTE_ADDR="+r.RemoteAddr, "HTTP_GIT_PROTOCOL="+r.Header.Get("Git-Protocol"))
+	return cmd
 }
 
 // streamCGI forwards a CGI response without holding its body in memory. Git
