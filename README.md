@@ -30,6 +30,15 @@ The push is applied to GitHub with that token, so it needs write access to the u
 
 Requested GitHub directories are cached. Their virtual history contains commits that affect the selected path, with that path removed from the checkout root. All directories of one upstream share a blobless mirror (commits and trees only); a build downloads only the file contents under its directory, so a new directory of a large repository is ready in seconds.
 
+## Traceability
+
+Virtual commits have different ids from their upstream commits, because the selected path is removed. Each virtual commit names its upstream commit:
+
+- in an `Upstream-Commit: <sha>` trailer of its message;
+- in a note under `refs/notes/upstream`. Git does not fetch notes by default; fetch them once with `git fetch origin 'refs/notes/*:refs/notes/*'`, then `git log --notes=upstream` shows them.
+
+A commit pushed through subgit has no `Upstream-Commit` trailer, since its id is chosen by the pusher before the upstream commit exists. Instead, its upstream commit carries a `Subgit-Commit: <virtual sha>` trailer, and the note names the upstream commit as for any other commit.
+
 ## Freshness guarantee
 
 subgit never advertises stale refs. Every clone, fetch and push starts with a ref advertisement (`info/refs`). At that point subgit runs `git ls-remote` against GitHub and compares the upstream head with the commit the cache was built from. That commit is recorded in `subgit-upstream` inside each virtual repository.
@@ -94,7 +103,7 @@ git add . && git commit -m "Update selected folder" && git push
 
 - Only public GitHub repositories and their `main` branch are currently supported.
 - A virtual push succeeds only after its upstream projection succeeds. If GitHub rejects the projection—for example because the upstream branch moved—the virtual branch is rolled back and Git reports a conflict.
-- The service projects each pushed commit's complete virtual tree into the selected directory, one upstream commit per pushed commit. Each upstream commit keeps its virtual commit's author, committer, dates and message, so the rebuilt virtual repository reproduces the pushed commit hashes. Merge commits keep only their first parent, so a pushed merge is rewritten. One exception: subgit cannot reproduce a GPG/SSH signature. A signed pushed commit is therefore replaced by an unsigned commit with the same content, and the pusher must run `git pull --rebase`, or disable commit signing for the clone.
+- The service projects each pushed commit's complete virtual tree into the selected directory, one upstream commit per pushed commit. Each upstream commit keeps its virtual commit's author, committer, dates and message, plus a `Subgit-Commit` trailer (see [Traceability](#traceability)). The rebuilt virtual repository restores the pushed commits byte for byte, GPG/SSH signatures included, so the pusher's history is never rewritten. Merge commits keep only their first parent, so a pushed merge is rewritten.
 - Every rebuild re-filters the full upstream history. For a large repository, a fetch right after an upstream commit can receive the retryable 503 until the rebuild completes. Building `labri-progress/what-are-they-doing/paper` from scratch takes about 20 seconds.
 - OAuth sessions are held in memory, so a service restart requires users to authorize again.
 - Run this behind TLS. The callback-provided temporary password is stored in the Git remote's push URL.

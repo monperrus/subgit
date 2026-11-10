@@ -199,7 +199,7 @@ func TestSyncFetchesOnlySelectedDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	virtual := filepath.Join(s.config.DataDir, "repositories", r.Name+".git")
-	if got := git(t, virtual, "for-each-ref", "--format=%(refname)"); got != "refs/heads/main" {
+	if got := git(t, virtual, "for-each-ref", "--format=%(refname)"); got != "refs/heads/main\nrefs/notes/upstream" {
 		t.Fatalf("refs = %q", got)
 	}
 	git(t, virtual, "fsck", "--strict")
@@ -218,8 +218,63 @@ func TestSyncFetchesOnlySelectedDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	git(t, full, "filter-repo", "--force", "--refs", "refs/heads/main", "--path", "paper/", "--path-rename", "paper/:")
-	if got, want := git(t, virtual, "rev-parse", "main"), git(t, full, "rev-parse", "main"); got != want {
-		t.Fatalf("virtual head %s differs from full-clone filter-repo %s", got, want)
+	// Same history except for the Upstream-Commit trailers.
+	format := "--format=%T %an %ae %ad %cn %ce %cd %s"
+	if got, want := git(t, virtual, "log", format, "main"), git(t, full, "log", format, "main"); got != want {
+		t.Fatalf("virtual history differs from full-clone filter-repo:\n%s\n---\n%s", got, want)
+	}
+}
+
+// Every virtual commit names its upstream commit, in a trailer and in a note,
+// and rebuilding the same upstream yields the same virtual hashes.
+func TestSyncRecordsUpstreamCommit(t *testing.T) {
+	up := upstream(t)
+	commitFile(t, up, "data/big.csv", "outside\n")
+	commitFile(t, up, "paper/paper.tex", "v2\n")
+	s := testServer(t, "1m")
+	r := Repository{Name: "paper", Upstream: up, Ref: "main", Path: "paper"}
+	if err := s.ensure(context.Background(), r, "id"); err != nil {
+		t.Fatal(err)
+	}
+	virtual := filepath.Join(s.config.DataDir, "repositories", r.Name+".git")
+	// The upstream commits that touch paper/, newest first.
+	want := strings.Fields(git(t, up, "log", "--format=%H", "main", "--", "paper"))
+	got := strings.Fields(git(t, virtual, "log", "--format=%(trailers:key=Upstream-Commit,valueonly)", "main"))
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("Upstream-Commit trailers = %v, want %v", got, want)
+	}
+	if msg := git(t, virtual, "log", "-1", "--format=%B", "main"); msg != "update paper/paper.tex\n\nUpstream-Commit: "+want[0] {
+		t.Fatalf("message = %q", msg)
+	}
+	if note := git(t, virtual, "notes", "--ref=upstream", "show", "main"); note != "Upstream-Commit: "+want[0] {
+		t.Fatalf("note = %q", note)
+	}
+	git(t, virtual, "fsck", "--strict")
+	head := git(t, virtual, "rev-parse", "main")
+	if err := os.Remove(filepath.Join(virtual, upstreamFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ensure(context.Background(), r, "id"); err != nil {
+		t.Fatal(err)
+	}
+	if again := git(t, virtual, "rev-parse", "main"); again != head {
+		t.Fatalf("rebuild changed the virtual head: %s != %s", again, head)
+	}
+}
+
+func TestAddTrailer(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"subject\n", "subject\n\nK: v\n"},
+		{"subject", "subject\n\nK: v\n"},
+		{"Fix: subject\n", "Fix: subject\n\nK: v\n"},
+		{"subject\n\nbody\n", "subject\n\nbody\n\nK: v\n"},
+		{"subject\n\nCo-Authored-By: A <a@b>\n", "subject\n\nCo-Authored-By: A <a@b>\nK: v\n"},
+		{"subject\n\nbody\nCo-Authored-By: A <a@b>\n\n", "subject\n\nbody\nCo-Authored-By: A <a@b>\n\nK: v\n"},
+		{"", "K: v\n"},
+	} {
+		if got := addTrailer([]byte(c.in), "K", "v"); string(got) != c.want {
+			t.Errorf("addTrailer(%q) = %q, want %q", c.in, got, c.want)
+		}
 	}
 }
 
@@ -242,13 +297,27 @@ func TestWriteThroughKeepsPushedCommitHashAfterRebuild(t *testing.T) {
 	}
 	git(t, clone, "config", "user.name", "Pusher")
 	git(t, clone, "config", "user.email", "pusher@example.com")
-	git(t, clone, "config", "commit.gpgsign", "false") // signed pushes cannot be reproduced
+	git(t, clone, "config", "commit.gpgsign", "false")
 	before := git(t, virtual, "rev-parse", "refs/heads/main")
-	for _, content := range []string{"pushed 1\n", "pushed 2\n", "pushed 3\n"} {
+	for _, content := range []string{"pushed 1\n", "pushed 2\n"} {
 		commitFile(t, clone, "paper.tex", content)
 	}
+	// A signed commit: upstream cannot carry the signature, the rebuild must
+	// still restore it. The signature is not checked, only its bytes matter.
+	commitFile(t, clone, "paper.tex", "pushed 3\n")
+	raw := git(t, clone, "cat-file", "commit", "HEAD")
+	headers, message, _ := strings.Cut(raw, "\n\n")
+	signed := headers + "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEz\n -----END PGP SIGNATURE-----\n\n" + message + "\n"
+	hashObject := exec.Command("git", "-C", clone, "hash-object", "-w", "-t", "commit", "--stdin")
+	hashObject.Stdin = strings.NewReader(signed)
+	out, err := hashObject.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, clone, "update-ref", "refs/heads/main", strings.TrimSpace(string(out)))
 	git(t, clone, "push", "origin", "main")
 	pushed := git(t, clone, "rev-parse", "HEAD")
+	pushedAll := strings.Fields(git(t, clone, "rev-list", "--reverse", before+"..HEAD"))
 
 	if err := s.writeThrough(context.Background(), r, "", before); err != nil {
 		t.Fatal(err)
@@ -258,6 +327,16 @@ func TestWriteThroughKeepsPushedCommitHashAfterRebuild(t *testing.T) {
 	}
 	if got := git(t, virtual, "rev-parse", "refs/heads/main"); got != pushed {
 		t.Fatalf("rebuild rewrote the pushed commit: %s != %s\n%s\n---\n%s", got, pushed, git(t, virtual, "cat-file", "commit", got), git(t, clone, "cat-file", "commit", pushed))
+	}
+	// Upstream names each pushed virtual commit; the notes name upstream back.
+	upstreamCommits := strings.Fields(git(t, up, "rev-list", "--reverse", "-n", "3", "main"))
+	for i, c := range pushedAll {
+		if got := git(t, up, "log", "-1", "--format=%(trailers:key=Subgit-Commit,valueonly)", upstreamCommits[i]); got != c {
+			t.Errorf("upstream %s: Subgit-Commit = %q, want %s", upstreamCommits[i], got, c)
+		}
+		if note := git(t, virtual, "notes", "--ref=upstream", "show", c); note != "Upstream-Commit: "+upstreamCommits[i] {
+			t.Errorf("note on %s = %q", c, note)
+		}
 	}
 }
 

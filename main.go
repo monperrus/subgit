@@ -252,6 +252,9 @@ func (s *Server) sync(ctx context.Context, r Repository) error {
 	if err := run(ctx, "git", "-C", tmp, "filter-repo", "--force", "--refs", "refs/heads/"+r.Ref, "--path", prefix, "--path-rename", prefix+":"); err != nil {
 		return fmt.Errorf("filter history: %w", err)
 	}
+	if err := annotateHistory(ctx, tmp, "refs/heads/"+r.Ref, s.pushedDir(r)); err != nil {
+		return fmt.Errorf("record upstream commits: %w", err)
+	}
 
 	// Copy the filtered branch into a complete, ordinary repository; the
 	// fetch fails if any object of the virtual history is missing.
@@ -263,7 +266,7 @@ func (s *Server) sync(ctx context.Context, r Repository) error {
 	for _, args := range [][]string{
 		{"init", "-q", "--bare"},
 		{"symbolic-ref", "HEAD", "refs/heads/" + r.Ref},
-		{"fetch", "-q", "--no-tags", tmp, "+refs/heads/" + r.Ref + ":refs/heads/" + r.Ref},
+		{"fetch", "-q", "--no-tags", tmp, "+refs/heads/" + r.Ref + ":refs/heads/" + r.Ref, "+" + notesRef + ":" + notesRef},
 		{"config", "http.receivepack", "true"},
 	} {
 		if err := run(ctx, "git", append([]string{"-C", next}, args...)...); err != nil {
@@ -479,7 +482,7 @@ func (s *Server) writeThrough(ctx context.Context, r Repository, token, oldHead 
 	if err := run(ctx, "git", "-C", work, "checkout"); err != nil {
 		return fmt.Errorf("checkout upstream directory for write: %w", err)
 	}
-	// Replay each pushed commit, so that the next materialization reproduces
+	// Replay each pushed commit, so that the next materialization restores
 	// every pushed hash, not only the last one. Merges keep their first parent.
 	commits := []string{strings.TrimSpace(string(head))}
 	if oldHead != "" {
@@ -492,7 +495,7 @@ func (s *Server) writeThrough(ctx context.Context, r Repository, token, oldHead 
 		}
 	}
 	for _, c := range commits {
-		if err := projectCommit(ctx, virtual, work, r.Path, c); err != nil {
+		if err := projectCommit(ctx, virtual, work, r.Path, s.pushedDir(r), c); err != nil {
 			return err
 		}
 	}
@@ -502,9 +505,16 @@ func (s *Server) writeThrough(ctx context.Context, r Repository, token, oldHead 
 	return nil
 }
 
+// pushedDir holds the raw commits pushed to r, named by id; rebuilds restore
+// them from there (see annotateHistory).
+func (s *Server) pushedDir(r Repository) string {
+	return filepath.Join(s.config.DataDir, "pushed", r.Name)
+}
+
 // projectCommit commits, in the upstream checkout work, the tree of the
-// virtual commit c under path, with c's message, author and committer.
-func projectCommit(ctx context.Context, virtual, work, path, c string) error {
+// virtual commit c under path, with c's author, committer and message plus a
+// Subgit-Commit trailer naming c. It stores c in pushed for the rebuild.
+func projectCommit(ctx context.Context, virtual, work, path, pushed, c string) error {
 	destination := filepath.Join(work, filepath.FromSlash(path))
 	if err := os.RemoveAll(destination); err != nil {
 		return err
@@ -535,7 +545,14 @@ func projectCommit(ctx context.Context, virtual, work, path, c string) error {
 	if err != nil {
 		return fmt.Errorf("read pushed commit message: %w", err)
 	}
+	if err := os.MkdirAll(pushed, 0755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(pushed, c), raw, 0644); err != nil {
+		return fmt.Errorf("store pushed commit: %w", err)
+	}
 	_, message, _ := bytes.Cut(raw, []byte("\n\n"))
+	message = addTrailer(message, subgitTrailer, c)
 	identity, err := runOutput(ctx, "git", "-C", virtual, "log", "-1", "--format=%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd", "--date=raw", c)
 	if err != nil {
 		return fmt.Errorf("read pushed commit identity: %w", err)
@@ -548,9 +565,7 @@ func projectCommit(ctx context.Context, virtual, work, path, c string) error {
 	if err := os.WriteFile(messageFile, message, 0600); err != nil {
 		return err
 	}
-	// Reuse the pushed commit's author and committer verbatim so that the next
-	// materialization of the upstream commit reproduces the pushed commit hash
-	// instead of rewriting the pusher's history.
+	// Upstream keeps the pushed commit's author and committer verbatim.
 	commit := exec.CommandContext(ctx, "git", "-C", work, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "--cleanup=verbatim", "-F", messageFile)
 	commit.Env = append(os.Environ(),
 		"GIT_AUTHOR_NAME="+id[0], "GIT_AUTHOR_EMAIL="+id[1], "GIT_AUTHOR_DATE="+id[2],
