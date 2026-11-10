@@ -155,6 +155,31 @@ func TestEnsureRebuildsLegacyCacheWithoutRecordedUpstream(t *testing.T) {
 	}
 }
 
+// A cache built by an older subgit, e.g. without Upstream-Commit trailers,
+// is rebuilt although upstream did not move.
+func TestEnsureRebuildsCacheOfOlderBuildFormat(t *testing.T) {
+	up := upstream(t)
+	r := Repository{Name: "paper", Upstream: up, Ref: "main", Path: "paper"}
+	s := testServer(t, "1m")
+	if err := s.ensure(context.Background(), r, "id"); err != nil {
+		t.Fatal(err)
+	}
+	virtual := filepath.Join(s.config.DataDir, "repositories", r.Name+".git")
+	head := git(t, up, "rev-parse", "main")
+	if err := os.WriteFile(filepath.Join(virtual, upstreamFile), []byte(head+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if s.served(r) != "" {
+		t.Fatal("cache of an older build format counts as fresh")
+	}
+	if err := s.ensure(context.Background(), r, "id"); err != nil {
+		t.Fatal(err)
+	}
+	if s.served(r) != head {
+		t.Fatalf("served = %q, want %s", s.served(r), head)
+	}
+}
+
 func TestEnsureRefusesWhenUpstreamUnreachable(t *testing.T) {
 	s := testServer(t, "1m")
 	r := Repository{Name: "paper", Upstream: filepath.Join(t.TempDir(), "missing"), Ref: "main", Path: "paper"}

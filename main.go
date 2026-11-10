@@ -40,9 +40,15 @@ type Config struct {
 }
 
 // upstreamFile records, inside each virtual repository, the upstream commit
-// it was materialized from. Freshness is decided by comparing it with
-// the live upstream head, not by elapsed time.
+// it was materialized from and the buildFormat that produced it. Freshness
+// is decided by comparing them with the live upstream head and the current
+// buildFormat, not by elapsed time.
 const upstreamFile = "subgit-upstream"
+
+// buildFormat changes whenever the same upstream yields a different virtual
+// history, so that caches built by an older subgit are rebuilt.
+// 2: Upstream-Commit trailers and refs/notes/upstream.
+const buildFormat = "format 2"
 
 var (
 	errRefreshing   = errors.New("upstream moved; the virtual repository is being rebuilt, retry shortly")
@@ -273,7 +279,7 @@ func (s *Server) sync(ctx context.Context, r Repository) error {
 			return fmt.Errorf("assemble virtual repository: %w", err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(next, upstreamFile), source, 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(next, upstreamFile), []byte(strings.TrimSpace(string(source))+"\n"+buildFormat+"\n"), 0644); err != nil {
 		return err
 	}
 
@@ -417,13 +423,17 @@ func (s *Server) upstreamHead(ctx context.Context, r Repository) (string, error)
 }
 
 // served returns the upstream commit the current cache was built from, or ""
-// for a missing cache or one built before subgit recorded it.
+// for a missing cache or one built by an older build format.
 func (s *Server) served(r Repository) string {
 	b, err := os.ReadFile(filepath.Join(s.config.DataDir, "repositories", r.Name+".git", upstreamFile))
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(b))
+	head, format, _ := strings.Cut(strings.TrimSpace(string(b)), "\n")
+	if format != buildFormat {
+		return ""
+	}
+	return head
 }
 
 func (s *Server) updateStatus(id string, f func(*repoStatus)) {

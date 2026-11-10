@@ -41,13 +41,13 @@ A commit pushed through subgit has no `Upstream-Commit` trailer, since its id is
 
 ## Freshness guarantee
 
-subgit never advertises stale refs. Every clone, fetch and push starts with a ref advertisement (`info/refs`). At that point subgit runs `git ls-remote` against GitHub and compares the upstream head with the commit the cache was built from. That commit is recorded in `subgit-upstream` inside each virtual repository.
+subgit never advertises stale refs. Every clone, fetch and push starts with a ref advertisement (`info/refs`). At that point subgit runs `git ls-remote` against GitHub and compares the upstream head with the commit the cache was built from. That commit is recorded in `subgit-upstream` inside each virtual repository, together with the build format of the subgit version that built it.
 
 - Heads match: the cache is served. This adds one `ls-remote` round trip, about 0.5 s.
 - Upstream moved: the request waits up to `refresh_wait` for the rebuild. If the rebuild takes longer, the request fails with `503 Service Unavailable`, `Retry-After: 10` and the message `upstream moved; the virtual repository is being rebuilt, retry shortly`. Rerun the Git command.
 - GitHub unreachable: the request fails with `503` and the message `cannot verify freshness against upstream`. subgit does not fall back to the cache.
 
-Freshness does not depend on time or on process state. A restart, a failed earlier refresh, or a cache built by an older subgit without `subgit-upstream` all trigger a rebuild on the next request. A background poller rebuilds known repositories every `refresh_interval`, so the rebuild usually happens before anyone fetches.
+Freshness does not depend on time or on process state. A restart, a failed earlier refresh, or a cache built by a subgit version with another build format all trigger a rebuild on the next request. A background poller rebuilds known repositories every `refresh_interval`, so the rebuild usually happens before anyone fetches.
 
 ## Local run
 
