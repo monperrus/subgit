@@ -412,6 +412,12 @@ func (s *Server) upstreamHead(ctx context.Context, r Repository) (string, error)
 	ref := "refs/heads/" + r.Ref
 	out, err := runOutput(ctx, "git", "ls-remote", r.Upstream, ref)
 	if err != nil {
+		// Git's stderr says why it failed (DNS, TLS, rate limit, missing repository).
+		// The upstream URL carries no token here, so its stderr is safe to log.
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && len(exit.Stderr) > 0 {
+			return "", fmt.Errorf("git ls-remote %s: %w: %s", r.Upstream, err, strings.TrimSpace(string(exit.Stderr)))
+		}
 		return "", fmt.Errorf("git ls-remote %s: %w", r.Upstream, err)
 	}
 	for _, line := range strings.Split(string(out), "\n") {

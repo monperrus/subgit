@@ -185,8 +185,13 @@ func TestEnsureRebuildsCacheOfOlderBuildFormat(t *testing.T) {
 func TestEnsureRefusesWhenUpstreamUnreachable(t *testing.T) {
 	s := testServer(t, "1m")
 	r := Repository{Name: "paper", Upstream: filepath.Join(t.TempDir(), "missing"), Ref: "main", Path: "paper"}
-	if err := s.ensure(context.Background(), r, "id"); !errors.Is(err, errUnverifiable) {
+	err := s.ensure(context.Background(), r, "id")
+	if !errors.Is(err, errUnverifiable) {
 		t.Fatalf("err = %v, want errUnverifiable", err)
+	}
+	// The log must say why Git failed, not only "exit status 128".
+	if !strings.Contains(err.Error(), "does not appear to be a git repository") {
+		t.Fatalf("err = %v, want Git's stderr", err)
 	}
 }
 
