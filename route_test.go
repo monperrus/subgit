@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -310,7 +311,26 @@ func TestAddTrailer(t *testing.T) {
 	}
 }
 
-// A push of several commits must survive a rebuild commit by commit.
+// rewriteHead replaces the head commit of dir by f of its raw bytes.
+func rewriteHead(t *testing.T, dir string, f func(headers, message string) string) {
+	t.Helper()
+	raw, err := runOutput(context.Background(), "git", "-C", dir, "cat-file", "commit", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers, message, _ := strings.Cut(string(raw), "\n\n")
+	hashObject := exec.Command("git", "-C", dir, "hash-object", "-w", "-t", "commit", "--stdin")
+	hashObject.Stdin = strings.NewReader(f(headers, message))
+	out, err := hashObject.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, dir, "update-ref", "refs/heads/main", strings.TrimSpace(string(out)))
+}
+
+// A push of several commits must survive a rebuild commit by commit, from
+// the upstream commits alone: a fresh subgit instance, which never saw the
+// push, rebuilds the same hashes.
 func TestWriteThroughKeepsPushedCommitHashAfterRebuild(t *testing.T) {
 	work := upstream(t)
 	up := filepath.Join(t.TempDir(), "upstream.git")
@@ -331,22 +351,21 @@ func TestWriteThroughKeepsPushedCommitHashAfterRebuild(t *testing.T) {
 	git(t, clone, "config", "user.email", "pusher@example.com")
 	git(t, clone, "config", "commit.gpgsign", "false")
 	before := git(t, virtual, "rev-parse", "refs/heads/main")
-	for _, content := range []string{"pushed 1\n", "pushed 2\n"} {
-		commitFile(t, clone, "paper.tex", content)
-	}
-	// A signed commit: upstream cannot carry the signature, the rebuild must
-	// still restore it. The signature is not checked, only its bytes matter.
+	commitFile(t, clone, "paper.tex", "pushed 1\n")
+	// git archive would drop an export-ignore file; upstream must not.
+	commitFile(t, clone, ".gitattributes", "notes.txt export-ignore\n")
+	commitFile(t, clone, "notes.txt", "kept\n")
+	// A message without final newline, ending with a trailer-like line.
+	commitFile(t, clone, "paper.tex", "pushed 2\n")
+	rewriteHead(t, clone, func(headers, message string) string {
+		return headers + "\n\nsubject\n\nSubgit-Commit: 0000000000000000000000000000000000000000"
+	})
+	// A signed commit: upstream cannot carry the signature as a signature,
+	// the rebuild must still restore it. Only its bytes matter.
 	commitFile(t, clone, "paper.tex", "pushed 3\n")
-	raw := git(t, clone, "cat-file", "commit", "HEAD")
-	headers, message, _ := strings.Cut(raw, "\n\n")
-	signed := headers + "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEz\n -----END PGP SIGNATURE-----\n\n" + message + "\n"
-	hashObject := exec.Command("git", "-C", clone, "hash-object", "-w", "-t", "commit", "--stdin")
-	hashObject.Stdin = strings.NewReader(signed)
-	out, err := hashObject.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	git(t, clone, "update-ref", "refs/heads/main", strings.TrimSpace(string(out)))
+	rewriteHead(t, clone, func(headers, message string) string {
+		return headers + "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEz\n -----END PGP SIGNATURE-----\n\n" + message
+	})
 	git(t, clone, "push", "origin", "main")
 	pushed := git(t, clone, "rev-parse", "HEAD")
 	pushedAll := strings.Fields(git(t, clone, "rev-list", "--reverse", before+"..HEAD"))
@@ -354,20 +373,110 @@ func TestWriteThroughKeepsPushedCommitHashAfterRebuild(t *testing.T) {
 	if err := s.writeThrough(context.Background(), r, "", before); err != nil {
 		t.Fatal(err)
 	}
+	fresh := testServer(t, "1m")
+	if err := fresh.ensure(context.Background(), r, "id"); err != nil {
+		t.Fatal(err)
+	}
+	rebuilt := filepath.Join(fresh.config.DataDir, "repositories", r.Name+".git")
+	if got := git(t, rebuilt, "rev-parse", "refs/heads/main"); got != pushed {
+		t.Fatalf("rebuild rewrote the pushed commit: %s != %s\n%s\n---\n%s", got, pushed, git(t, rebuilt, "cat-file", "commit", got), git(t, clone, "cat-file", "commit", pushed))
+	}
+	// Upstream names each pushed virtual commit and how to rebuild it; the
+	// notes name upstream back.
+	upstreamCommits := strings.Fields(git(t, up, "rev-list", "--reverse", "-n", strconv.Itoa(len(pushedAll)), "main"))
+	for i, c := range pushedAll {
+		for key, want := range map[string]string{subgitTrailer: c, versionTrailer: metadataVersion, pathTrailer: "paper"} {
+			values := strings.Fields(git(t, up, "log", "-1", "--format=%(trailers:key="+key+",valueonly)", upstreamCommits[i]))
+			if got := strings.Join(values[len(values)-1:], ""); got != want {
+				t.Errorf("upstream %s: %s = %q, want %q", upstreamCommits[i], key, got, want)
+			}
+		}
+		if note := git(t, rebuilt, "notes", "--ref=upstream", "show", c); note != "Upstream-Commit: "+upstreamCommits[i] {
+			t.Errorf("note on %s = %q", c, note)
+		}
+	}
+	if _, err := os.Stat(s.pushedDir(r)); !os.IsNotExist(err) {
+		t.Errorf("push still stores commits in %s", s.pushedDir(r))
+	}
+}
+
+// Commits pushed before Subgit-Metadata-Version existed carry only
+// Subgit-Commit; the rebuild restores them from the stored pushed commits.
+func TestRebuildRestoresLegacyPushedCommit(t *testing.T) {
+	work := upstream(t)
+	s := testServer(t, "1m")
+	r := Repository{Name: "paper", Upstream: "file://" + work, Ref: "main", Path: "paper"}
 	if err := s.ensure(context.Background(), r, "id"); err != nil {
 		t.Fatal(err)
 	}
-	if got := git(t, virtual, "rev-parse", "refs/heads/main"); got != pushed {
-		t.Fatalf("rebuild rewrote the pushed commit: %s != %s\n%s\n---\n%s", got, pushed, git(t, virtual, "cat-file", "commit", got), git(t, clone, "cat-file", "commit", pushed))
+	virtual := filepath.Join(t.TempDir(), "virtual")
+	if err := run(context.Background(), "git", "clone", "-q", filepath.Join(s.config.DataDir, "repositories", "paper.git"), virtual); err != nil {
+		t.Fatal(err)
 	}
-	// Upstream names each pushed virtual commit; the notes name upstream back.
-	upstreamCommits := strings.Fields(git(t, up, "rev-list", "--reverse", "-n", "3", "main"))
-	for i, c := range pushedAll {
-		if got := git(t, up, "log", "-1", "--format=%(trailers:key=Subgit-Commit,valueonly)", upstreamCommits[i]); got != c {
-			t.Errorf("upstream %s: Subgit-Commit = %q, want %s", upstreamCommits[i], got, c)
+	git(t, virtual, "config", "user.name", "Pusher")
+	git(t, virtual, "config", "user.email", "pusher@example.com")
+	git(t, virtual, "config", "commit.gpgsign", "false")
+	commitFile(t, virtual, "paper.tex", "legacy\n")
+	rewriteHead(t, virtual, func(headers, message string) string {
+		return headers + "\ngpgsig -----BEGIN PGP SIGNATURE-----\n iQEz\n -----END PGP SIGNATURE-----\n\n" + message
+	})
+	legacy := git(t, virtual, "rev-parse", "HEAD")
+	if err := os.MkdirAll(s.pushedDir(r), 0755); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := runOutput(context.Background(), "git", "-C", virtual, "cat-file", "commit", legacy)
+	if err := os.WriteFile(filepath.Join(s.pushedDir(r), legacy), raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+	// The upstream projection as the legacy write-through made it: the
+	// virtual tree under paper/, its identities, message and trailer.
+	tree := git(t, work, "rev-parse", "HEAD^{tree}")
+	git(t, work, "fetch", "-q", virtual, "main")
+	git(t, work, "read-tree", tree)
+	git(t, work, "rm", "-q", "-r", "--cached", "paper")
+	git(t, work, "read-tree", "--prefix=paper/", legacy+"^{tree}")
+	newTree := git(t, work, "write-tree")
+	env := strings.Split(git(t, virtual, "log", "-1", "--format=GIT_AUTHOR_NAME=%an%nGIT_AUTHOR_EMAIL=%ae%nGIT_AUTHOR_DATE=%ad%nGIT_COMMITTER_NAME=%cn%nGIT_COMMITTER_EMAIL=%ce%nGIT_COMMITTER_DATE=%cd", "--date=raw", legacy), "\n")
+	commitTree := exec.Command("git", "-C", work, "commit-tree", newTree, "-p", "HEAD", "-F", "-")
+	commitTree.Env = append(os.Environ(), env...)
+	commitTree.Stdin = strings.NewReader("update paper.tex\n\nSubgit-Commit: " + legacy + "\n")
+	out, err := commitTree.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, work, "update-ref", "refs/heads/main", strings.TrimSpace(string(out)))
+	git(t, work, "reset", "-q", "--hard")
+	if err := s.ensure(context.Background(), r, "id"); err != nil {
+		t.Fatal(err)
+	}
+	if got := git(t, filepath.Join(s.config.DataDir, "repositories", "paper.git"), "rev-parse", "main"); got != legacy {
+		t.Fatalf("legacy pushed commit rebuilt as %s, want %s", got, legacy)
+	}
+}
+
+func TestProjectionMessageRoundTrips(t *testing.T) {
+	for _, m := range []string{
+		"subject\n",
+		"subject",
+		"",
+		"subject\n\n",
+		"subject\n\nbody\n",
+		"subject\n\nCo-Authored-By: A <a@b>\n",
+		"subject\n\nCo-Authored-By: A <a@b>",
+		"Subgit-Commit: abc\n",
+		"subject\n\nSubgit-Mount-Path: elsewhere\n",
+		"subject\n\nSubgit-Metadata-Version: 1\nSubgit-Header: x eA==\n",
+		"subject\r\n\r\nbody\r\n",
+	} {
+		raw := "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\n" + m
+		c := parseCommit([]byte(raw))
+		c.message = projectionMessage([]byte(raw), "paper")
+		got, ok := unprojectCommit(c, "paper")
+		if !ok || string(got) != raw {
+			t.Errorf("message %q: unproject = %q, %v", m, got, ok)
 		}
-		if note := git(t, virtual, "notes", "--ref=upstream", "show", c); note != "Upstream-Commit: "+upstreamCommits[i] {
-			t.Errorf("note on %s = %q", c, note)
+		if _, ok := unprojectCommit(c, "other"); ok {
+			t.Errorf("message %q: unprojected under another mount path", m)
 		}
 	}
 }

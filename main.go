@@ -258,7 +258,7 @@ func (s *Server) sync(ctx context.Context, r Repository) error {
 	if err := run(ctx, "git", "-C", tmp, "filter-repo", "--force", "--refs", "refs/heads/"+r.Ref, "--path", prefix, "--path-rename", prefix+":"); err != nil {
 		return fmt.Errorf("filter history: %w", err)
 	}
-	if err := annotateHistory(ctx, tmp, "refs/heads/"+r.Ref, s.pushedDir(r)); err != nil {
+	if err := annotateHistory(ctx, tmp, "refs/heads/"+r.Ref, r.Path, s.pushedDir(r)); err != nil {
 		return fmt.Errorf("record upstream commits: %w", err)
 	}
 
@@ -489,14 +489,13 @@ func (s *Server) writeThrough(ctx context.Context, r Repository, token, oldHead 
 	if strings.HasPrefix(upstream, "https://github.com/") {
 		upstream = "https://x-access-token:" + url.QueryEscape(token) + "@github.com/" + strings.TrimPrefix(strings.TrimSuffix(r.Upstream, ".git"), "https://github.com/") + ".git"
 	}
-	if err := run(ctx, "git", "clone", "--depth=1", "--filter=blob:none", "--no-checkout", "--branch", r.Ref, upstream, work); err != nil {
+	// A bare blobless clone holds the upstream trees; the virtual objects are
+	// reached through an alternate, so no file content is checked out.
+	if err := run(ctx, "git", "clone", "--bare", "--depth=1", "--filter=blob:none", "--branch", r.Ref, upstream, work); err != nil {
 		return fmt.Errorf("clone upstream for write: %w", err)
 	}
-	if err := run(ctx, "git", "-C", work, "sparse-checkout", "set", "--no-cone", r.Path); err != nil {
-		return fmt.Errorf("select upstream directory for write: %w", err)
-	}
-	if err := run(ctx, "git", "-C", work, "checkout"); err != nil {
-		return fmt.Errorf("checkout upstream directory for write: %w", err)
+	if err := os.WriteFile(filepath.Join(work, "objects", "info", "alternates"), []byte(filepath.Join(virtual, "objects")+"\n"), 0644); err != nil {
+		return err
 	}
 	// Replay each pushed commit, so that the next materialization restores
 	// every pushed hash, not only the last one. Merges keep their first parent.
@@ -511,7 +510,7 @@ func (s *Server) writeThrough(ctx context.Context, r Repository, token, oldHead 
 		}
 	}
 	for _, c := range commits {
-		if err := projectCommit(ctx, virtual, work, r.Path, s.pushedDir(r), c); err != nil {
+		if err := projectCommit(ctx, virtual, work, r.Path, c); err != nil {
 			return err
 		}
 	}
@@ -521,75 +520,85 @@ func (s *Server) writeThrough(ctx context.Context, r Repository, token, oldHead 
 	return nil
 }
 
-// pushedDir holds the raw commits pushed to r, named by id; rebuilds restore
-// them from there (see annotateHistory).
+// pushedDir holds the raw commits pushed to r before metadata version 1,
+// named by id; rebuilds restore them from there (see annotateHistory).
 func (s *Server) pushedDir(r Repository) string {
 	return filepath.Join(s.config.DataDir, "pushed", r.Name)
 }
 
-// projectCommit commits, in the upstream checkout work, the tree of the
-// virtual commit c under path, with c's author, committer and message plus a
-// Subgit-Commit trailer naming c. It stores c in pushed for the rebuild.
-func projectCommit(ctx context.Context, virtual, work, path, pushed, c string) error {
-	destination := filepath.Join(work, filepath.FromSlash(path))
-	if err := os.RemoveAll(destination); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(destination, 0755); err != nil {
-		return err
-	}
-	archive := exec.CommandContext(ctx, "git", "-C", virtual, "archive", c)
-	tar := exec.CommandContext(ctx, "tar", "-x", "-C", destination)
-	pipe, err := archive.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	tar.Stdin = pipe
-	if err := tar.Start(); err != nil {
-		return err
-	}
-	if err := archive.Run(); err != nil {
-		return err
-	}
-	if err := tar.Wait(); err != nil {
-		return err
-	}
-	if err := run(ctx, "git", "-C", work, "add", "--", path); err != nil {
-		return err
-	}
+// projectCommit commits, on HEAD of the bare upstream clone work, the virtual
+// commit c: its tree under path, its author and committer lines verbatim,
+// and its message with the projection trailers, from which the rebuild
+// restores c (see the file comment of history.go).
+func projectCommit(ctx context.Context, virtual, work, path, c string) error {
 	raw, err := runOutput(ctx, "git", "-C", virtual, "cat-file", "commit", c)
 	if err != nil {
-		return fmt.Errorf("read pushed commit message: %w", err)
+		return fmt.Errorf("read pushed commit: %w", err)
 	}
-	if err := os.MkdirAll(pushed, 0755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(pushed, c), raw, 0644); err != nil {
-		return fmt.Errorf("store pushed commit: %w", err)
-	}
-	_, message, _ := bytes.Cut(raw, []byte("\n\n"))
-	message = addTrailer(message, subgitTrailer, c)
-	identity, err := runOutput(ctx, "git", "-C", virtual, "log", "-1", "--format=%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd", "--date=raw", c)
+	v := parseCommit(raw)
+	head, err := runOutput(ctx, "git", "-C", work, "rev-parse", "HEAD", "HEAD^{tree}")
 	if err != nil {
-		return fmt.Errorf("read pushed commit identity: %w", err)
+		return fmt.Errorf("read upstream head: %w", err)
 	}
-	id := strings.Split(strings.TrimSpace(string(identity)), "\x00")
-	if len(id) != 6 {
-		return fmt.Errorf("read pushed commit identity: unexpected %q", identity)
+	ids := strings.Fields(string(head))
+	tree, err := replaceSubtree(ctx, work, ids[1], strings.Split(strings.Trim(path, "/"), "/"), v.tree)
+	if err != nil {
+		return fmt.Errorf("project pushed tree: %w", err)
 	}
-	messageFile := filepath.Join(work, ".subgit-message")
-	if err := os.WriteFile(messageFile, message, 0600); err != nil {
+	projection := commitObject{tree: tree, parents: ids[:1], message: projectionMessage(raw, path)}
+	for _, h := range headerGroups(v.other) {
+		if isIdentity(h) {
+			projection.other = append(projection.other, h)
+		}
+	}
+	id, err := writeObject(work, "commit", projection.bytes())
+	if err != nil {
 		return err
 	}
-	// Upstream keeps the pushed commit's author and committer verbatim.
-	commit := exec.CommandContext(ctx, "git", "-C", work, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "--cleanup=verbatim", "-F", messageFile)
-	commit.Env = append(os.Environ(),
-		"GIT_AUTHOR_NAME="+id[0], "GIT_AUTHOR_EMAIL="+id[1], "GIT_AUTHOR_DATE="+id[2],
-		"GIT_COMMITTER_NAME="+id[3], "GIT_COMMITTER_EMAIL="+id[4], "GIT_COMMITTER_DATE="+id[5])
-	if out, err := commit.CombinedOutput(); err != nil {
-		return fmt.Errorf("commit upstream projection: %w: %s", err, strings.TrimSpace(string(out)))
+	return run(ctx, "git", "-C", work, "update-ref", "HEAD", id, ids[0])
+}
+
+// replaceSubtree returns the tree that is tree with sub at path, written to
+// repo; an empty sub removes the entry. It reads trees only, never blobs.
+func replaceSubtree(ctx context.Context, repo, tree string, path []string, sub string) (string, error) {
+	var entries []string
+	old := ""
+	if tree != "" {
+		out, err := runOutput(ctx, "git", "-C", repo, "ls-tree", "-z", tree)
+		if err != nil {
+			return "", fmt.Errorf("list tree %s: %w", tree, err)
+		}
+		for _, e := range strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00") {
+			meta, name, _ := strings.Cut(e, "\t")
+			if name != path[0] {
+				entries = append(entries, e)
+			} else if f := strings.Fields(meta); len(f) == 3 && f[1] == "tree" {
+				old = f[2]
+			}
+		}
 	}
-	return nil
+	if len(path) > 1 {
+		var err error
+		if sub, err = replaceSubtree(ctx, repo, old, path[1:], sub); err != nil {
+			return "", err
+		}
+	}
+	if sub != emptyTree {
+		entries = append(entries, "040000 tree "+sub+"\t"+path[0])
+	}
+	var input strings.Builder
+	for _, e := range entries {
+		if e != "" {
+			input.WriteString(e + "\x00")
+		}
+	}
+	mktree := exec.CommandContext(ctx, "git", "-C", repo, "mktree", "-z", "--missing")
+	mktree.Stdin = strings.NewReader(input.String())
+	out, err := mktree.Output()
+	if err != nil {
+		return "", fmt.Errorf("write tree: %w", err)
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {

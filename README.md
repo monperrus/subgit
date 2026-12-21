@@ -37,7 +37,26 @@ Virtual commits have different ids from their upstream commits, because the sele
 - in an `Upstream-Commit: <sha>` trailer of its message;
 - in a note under `refs/notes/upstream`. Git does not fetch notes by default. Every rebuild replaces this ref (it is not a fast-forward), so fetch it with a forced refspec; to get it with every fetch, configure it once with `git config --add remote.origin.fetch '+refs/notes/upstream:refs/notes/upstream'`. Then `git log --notes=upstream` shows them.
 
-A commit pushed through subgit has no `Upstream-Commit` trailer, since its id is chosen by the pusher before the upstream commit exists. Instead, its upstream commit carries a `Subgit-Commit: <virtual sha>` trailer, and the note names the upstream commit as for any other commit.
+A commit pushed through subgit has no `Upstream-Commit` trailer, since its id is chosen by the pusher before the upstream commit exists. Instead, its upstream commit carries everything needed to rebuild the pushed commit, byte for byte, from upstream alone:
+
+```
+update paper.tex
+
+Subgit-Metadata-Version: 1
+Subgit-Mount-Path: paper
+Subgit-Commit: 0f69682de392fdab3e21774d347d51dab5323221
+Subgit-Header: gpgsig LS0tLS1CRUdJTiBQR1Ag...
+```
+
+- `Subgit-Metadata-Version`: the version of this encoding.
+- `Subgit-Mount-Path`: the upstream directory that is the root of the virtual repository.
+- `Subgit-Commit`: the id of the pushed commit.
+- `Subgit-Header`: one per header of the pushed commit other than tree, parent, author and committer (a GPG/SSH signature, an encoding), in order: its name and its base64 value.
+- `Subgit-Message`: present only when removing these trailers does not give back the pushed message exactly (no final newline, extra blank lines, its own `Subgit-*` trailers): the base64 message.
+
+The pushed commit is: the upstream tree at the mount path; the parents as rebuilt; the upstream `author` and `committer` lines, which are those of the pushed commit, followed by the `Subgit-Header` headers; and the upstream message without these trailers (and without the blank line before them, if they form their own paragraph) ending with one newline, or else the `Subgit-Message` value. A rebuild keeps it only if its id equals `Subgit-Commit`, otherwise it gives the commit an `Upstream-Commit` trailer like any other. A pushed merge never matches, since its side parents are not projected upstream. The note names the upstream commit as for any other commit.
+
+Commits pushed before metadata version 1 carry only `Subgit-Commit`; subgit rebuilds them from the copies it stored when they were pushed.
 
 ## Freshness guarantee
 
@@ -103,7 +122,7 @@ git add . && git commit -m "Update selected folder" && git push
 
 - Only public GitHub repositories and their `main` branch are currently supported.
 - A virtual push succeeds only after its upstream projection succeeds. If GitHub rejects the projection—for example because the upstream branch moved—the virtual branch is rolled back and Git reports a conflict.
-- The service projects each pushed commit's complete virtual tree into the selected directory, one upstream commit per pushed commit. Each upstream commit keeps its virtual commit's author, committer, dates and message, plus a `Subgit-Commit` trailer (see [Traceability](#traceability)). The rebuilt virtual repository restores the pushed commits byte for byte, GPG/SSH signatures included, so the pusher's history is never rewritten. Merge commits keep only their first parent, so a pushed merge is rewritten.
+- The service projects each pushed commit's complete virtual tree into the selected directory, one upstream commit per pushed commit. Each upstream commit keeps its virtual commit's exact tree, author, committer, dates and message, plus `Subgit-*` trailers from which the pushed commit is rebuilt (see [Traceability](#traceability)). The rebuilt virtual repository restores the pushed commits byte for byte, GPG/SSH signatures included, so the pusher's history is never rewritten. Merge commits keep only their first parent, so a pushed merge is rewritten.
 - Every rebuild re-filters the full upstream history. For a large repository, a fetch right after an upstream commit can receive the retryable 503 until the rebuild completes. Building `labri-progress/what-are-they-doing/paper` from scratch takes about 20 seconds.
 - OAuth sessions are held in memory, so a service restart requires users to authorize again.
 - Run this behind TLS. The callback-provided temporary password is stored in the Git remote's push URL.
