@@ -13,6 +13,7 @@ package main
 //
 //	Subgit-Metadata-Version: 1
 //	Subgit-Mount-Path: <path of the virtual root in upstream>
+//	Subgit-Repository: <clone URL of the virtual repository>   informative, when known
 //	Subgit-Commit: <virtual commit id>
 //	Subgit-Server: <URL of the subgit source at the commit the server runs>   informative, not used to rebuild
 //	Subgit-Header: <name> <base64 of value>   one per other virtual header (gpgsig, encoding, ...), in order
@@ -51,6 +52,7 @@ const (
 	versionTrailer  = "Subgit-Metadata-Version"
 	pathTrailer     = "Subgit-Mount-Path"
 	serverTrailer   = "Subgit-Server"
+	repoTrailer     = "Subgit-Repository"
 	headerTrailer   = "Subgit-Header"
 	messageTrailer  = "Subgit-Message"
 	metadataVersion = "1"
@@ -58,7 +60,7 @@ const (
 	emptyTree       = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 )
 
-var projectionTrailers = []string{versionTrailer, pathTrailer, subgitTrailer, serverTrailer, headerTrailer, messageTrailer}
+var projectionTrailers = []string{versionTrailer, pathTrailer, repoTrailer, subgitTrailer, serverTrailer, headerTrailer, messageTrailer}
 
 // sourceURL is where the subgit source lives.
 const sourceURL = "https://github.com/monperrus/subgit"
@@ -174,10 +176,15 @@ func isIdentity(header string) bool {
 }
 
 // projectionMessage returns the message of the upstream projection of raw,
-// the virtual commit mounted at path (see the file comment).
-func projectionMessage(raw []byte, path string) []byte {
+// the virtual commit mounted at path and served at repoURL, if not ""
+// (see the file comment).
+func projectionMessage(raw []byte, path, repoURL string) []byte {
 	v := parseCommit(raw)
-	lines := []string{versionTrailer + ": " + metadataVersion, pathTrailer + ": " + strings.Trim(path, "/"), subgitTrailer + ": " + objectID("commit", raw), serverTrailer + ": " + serverSource()}
+	lines := []string{versionTrailer + ": " + metadataVersion, pathTrailer + ": " + strings.Trim(path, "/")}
+	if repoURL != "" {
+		lines = append(lines, repoTrailer+": "+repoURL)
+	}
+	lines = append(lines, subgitTrailer+": "+objectID("commit", raw), serverTrailer+": "+serverSource())
 	for _, h := range headerGroups(v.other) {
 		if !isIdentity(h) {
 			name, value, _ := strings.Cut(h, " ")

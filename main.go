@@ -510,7 +510,7 @@ func (s *Server) writeThrough(ctx context.Context, r Repository, token, oldHead 
 		}
 	}
 	for _, c := range commits {
-		if err := projectCommit(ctx, virtual, work, r.Path, c); err != nil {
+		if err := projectCommit(ctx, virtual, work, r.Path, s.cloneURL(r), c); err != nil {
 			return err
 		}
 	}
@@ -526,11 +526,20 @@ func (s *Server) pushedDir(r Repository) string {
 	return filepath.Join(s.config.DataDir, "pushed", r.Name)
 }
 
+// cloneURL returns the public clone URL of r, or "" when the public URL of
+// the service is not configured or r does not come from a GitHub path URL.
+func (s *Server) cloneURL(r Repository) string {
+	if s.oauth == nil || s.oauth.publicURL == "" || r.Ref != "main" || !strings.HasPrefix(r.Upstream, "https://github.com/") {
+		return ""
+	}
+	return s.oauth.publicURL + "/" + strings.TrimSuffix(strings.TrimPrefix(r.Upstream, "https://github.com/"), ".git") + "/" + strings.Trim(r.Path, "/") + ".git"
+}
+
 // projectCommit commits, on HEAD of the bare upstream clone work, the virtual
 // commit c: its tree under path, its author and committer lines verbatim,
 // and its message with the projection trailers, from which the rebuild
 // restores c (see the file comment of history.go).
-func projectCommit(ctx context.Context, virtual, work, path, c string) error {
+func projectCommit(ctx context.Context, virtual, work, path, repoURL, c string) error {
 	raw, err := runOutput(ctx, "git", "-C", virtual, "cat-file", "commit", c)
 	if err != nil {
 		return fmt.Errorf("read pushed commit: %w", err)
@@ -545,7 +554,7 @@ func projectCommit(ctx context.Context, virtual, work, path, c string) error {
 	if err != nil {
 		return fmt.Errorf("project pushed tree: %w", err)
 	}
-	projection := commitObject{tree: tree, parents: ids[:1], message: projectionMessage(raw, path)}
+	projection := commitObject{tree: tree, parents: ids[:1], message: projectionMessage(raw, path, repoURL)}
 	for _, h := range headerGroups(v.other) {
 		if isIdentity(h) {
 			projection.other = append(projection.other, h)

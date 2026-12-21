@@ -455,6 +455,26 @@ func TestRebuildRestoresLegacyPushedCommit(t *testing.T) {
 	}
 }
 
+// The clone URL is the URL the repository is requested with.
+func TestCloneURL(t *testing.T) {
+	s := &Server{oauth: &OAuth{publicURL: "https://subgit.example"}}
+	u := "https://subgit.example/labri-progress/what-are-they-doing/paper/figures.git"
+	r, _, _, err := repositoryForURL(strings.TrimPrefix(u, "https://subgit.example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.cloneURL(r); got != u {
+		t.Errorf("cloneURL = %q, want %q", got, u)
+	}
+	r.Upstream = "file:///tmp/upstream.git"
+	if got := s.cloneURL(r); got != "" {
+		t.Errorf("cloneURL of a configured repository = %q", got)
+	}
+	if got := (&Server{oauth: &OAuth{}}).cloneURL(r); got != "" {
+		t.Errorf("cloneURL without public URL = %q", got)
+	}
+}
+
 func TestProjectionMessageRoundTrips(t *testing.T) {
 	for _, m := range []string{
 		"subject\n",
@@ -467,12 +487,16 @@ func TestProjectionMessageRoundTrips(t *testing.T) {
 		"Subgit-Commit: abc\n",
 		"subject\n\nSubgit-Mount-Path: elsewhere\n",
 		"subject\n\nSubgit-Server: elsewhere\n",
+		"subject\n\nSubgit-Repository: elsewhere\n",
 		"subject\n\nSubgit-Metadata-Version: 1\nSubgit-Header: x eA==\n",
 		"subject\r\n\r\nbody\r\n",
 	} {
 		raw := "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\n" + m
 		c := parseCommit([]byte(raw))
-		c.message = projectionMessage([]byte(raw), "paper")
+		c.message = projectionMessage([]byte(raw), "paper", "https://subgit.example/o/r/paper.git")
+		if got := projectionValues(c.message, repoTrailer); len(got) != 1 || got[0] != "https://subgit.example/o/r/paper.git" {
+			t.Errorf("message %q: %s = %q", m, repoTrailer, got)
+		}
 		got, ok := unprojectCommit(c, "paper")
 		if !ok || string(got) != raw {
 			t.Errorf("message %q: unproject = %q, %v", m, got, ok)
