@@ -45,12 +45,14 @@ update paper.tex
 Subgit-Metadata-Version: 1
 Subgit-Mount-Path: paper
 Subgit-Commit: 0f69682de392fdab3e21774d347d51dab5323221
+Subgit-Server: https://github.com/monperrus/subgit/commit/f1418d3...
 Subgit-Header: gpgsig LS0tLS1CRUdJTiBQR1Ag...
 ```
 
 - `Subgit-Metadata-Version`: the version of this encoding.
 - `Subgit-Mount-Path`: the upstream directory that is the root of the virtual repository.
 - `Subgit-Commit`: the id of the pushed commit.
+- `Subgit-Server`: the subgit source at the commit the server ran when it wrote this commit (Dokku's `GIT_REV`, else the commit `go build` recorded; the bare repository URL when neither is known). It is informative: the rebuild only removes it.
 - `Subgit-Header`: one per header of the pushed commit other than tree, parent, author and committer (a GPG/SSH signature, an encoding), in order: its name and its base64 value.
 - `Subgit-Message`: present only when removing these trailers does not give back the pushed message exactly (no final newline, extra blank lines, its own `Subgit-*` trailers): the base64 message.
 

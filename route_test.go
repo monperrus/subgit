@@ -370,6 +370,7 @@ func TestWriteThroughKeepsPushedCommitHashAfterRebuild(t *testing.T) {
 	pushed := git(t, clone, "rev-parse", "HEAD")
 	pushedAll := strings.Fields(git(t, clone, "rev-list", "--reverse", before+"..HEAD"))
 
+	t.Setenv("GIT_REV", "f1418d3d0000000000000000000000000000beef")
 	if err := s.writeThrough(context.Background(), r, "", before); err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +386,7 @@ func TestWriteThroughKeepsPushedCommitHashAfterRebuild(t *testing.T) {
 	// notes name upstream back.
 	upstreamCommits := strings.Fields(git(t, up, "rev-list", "--reverse", "-n", strconv.Itoa(len(pushedAll)), "main"))
 	for i, c := range pushedAll {
-		for key, want := range map[string]string{subgitTrailer: c, versionTrailer: metadataVersion, pathTrailer: "paper"} {
+		for key, want := range map[string]string{subgitTrailer: c, versionTrailer: metadataVersion, pathTrailer: "paper", serverTrailer: sourceURL + "/commit/f1418d3d0000000000000000000000000000beef"} {
 			values := strings.Fields(git(t, up, "log", "-1", "--format=%(trailers:key="+key+",valueonly)", upstreamCommits[i]))
 			if got := strings.Join(values[len(values)-1:], ""); got != want {
 				t.Errorf("upstream %s: %s = %q, want %q", upstreamCommits[i], key, got, want)
@@ -465,6 +466,7 @@ func TestProjectionMessageRoundTrips(t *testing.T) {
 		"subject\n\nCo-Authored-By: A <a@b>",
 		"Subgit-Commit: abc\n",
 		"subject\n\nSubgit-Mount-Path: elsewhere\n",
+		"subject\n\nSubgit-Server: elsewhere\n",
 		"subject\n\nSubgit-Metadata-Version: 1\nSubgit-Header: x eA==\n",
 		"subject\r\n\r\nbody\r\n",
 	} {

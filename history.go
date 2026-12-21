@@ -14,6 +14,7 @@ package main
 //	Subgit-Metadata-Version: 1
 //	Subgit-Mount-Path: <path of the virtual root in upstream>
 //	Subgit-Commit: <virtual commit id>
+//	Subgit-Server: <URL of the subgit source at the commit the server runs>   informative, not used to rebuild
 //	Subgit-Header: <name> <base64 of value>   one per other virtual header (gpgsig, encoding, ...), in order
 //	Subgit-Message: <base64 of the virtual message>   only when removing the trailers does not give it back
 //
@@ -39,6 +40,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 )
@@ -48,6 +50,7 @@ const (
 	subgitTrailer   = "Subgit-Commit"
 	versionTrailer  = "Subgit-Metadata-Version"
 	pathTrailer     = "Subgit-Mount-Path"
+	serverTrailer   = "Subgit-Server"
 	headerTrailer   = "Subgit-Header"
 	messageTrailer  = "Subgit-Message"
 	metadataVersion = "1"
@@ -55,7 +58,35 @@ const (
 	emptyTree       = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 )
 
-var projectionTrailers = []string{versionTrailer, pathTrailer, subgitTrailer, headerTrailer, messageTrailer}
+var projectionTrailers = []string{versionTrailer, pathTrailer, subgitTrailer, serverTrailer, headerTrailer, messageTrailer}
+
+// sourceURL is where the subgit source lives.
+const sourceURL = "https://github.com/monperrus/subgit"
+
+// serverSource returns the URL of the subgit source this process runs: the
+// commit Dokku deploys (GIT_REV) or the one go build recorded, else the
+// repository alone.
+func serverSource() string {
+	rev := os.Getenv("GIT_REV")
+	if info, ok := debug.ReadBuildInfo(); ok && rev == "" {
+		modified := false
+		for _, s := range info.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				rev = s.Value
+			case "vcs.modified":
+				modified = s.Value == "true"
+			}
+		}
+		if modified {
+			rev = "" // uncommitted changes: no commit describes this binary
+		}
+	}
+	if len(rev) != 40 || strings.Trim(rev, "0123456789abcdef") != "" {
+		return sourceURL
+	}
+	return sourceURL + "/commit/" + rev
+}
 
 var trailerLine = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*: `)
 
@@ -146,7 +177,7 @@ func isIdentity(header string) bool {
 // the virtual commit mounted at path (see the file comment).
 func projectionMessage(raw []byte, path string) []byte {
 	v := parseCommit(raw)
-	lines := []string{versionTrailer + ": " + metadataVersion, pathTrailer + ": " + strings.Trim(path, "/"), subgitTrailer + ": " + objectID("commit", raw)}
+	lines := []string{versionTrailer + ": " + metadataVersion, pathTrailer + ": " + strings.Trim(path, "/"), subgitTrailer + ": " + objectID("commit", raw), serverTrailer + ": " + serverSource()}
 	for _, h := range headerGroups(v.other) {
 		if !isIdentity(h) {
 			name, value, _ := strings.Cut(h, " ")
